@@ -1,0 +1,17 @@
+# Local user data, cookies, login sessions, and logs (NEVER commit!)
+data/
+logs/
+
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# OS files
+.DS_Store
+Thumbs.db
