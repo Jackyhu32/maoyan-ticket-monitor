@@ -128,6 +128,37 @@ class SeatAnalyzerTests(unittest.TestCase):
         self.assertIn(res.blocks[0].label, ("6排4座、6排5座", "6排6座、6排7座"))
         self.assertEqual(res.blocks[0].seats[0].grid_row_idx, 5)
 
+    def test_min_row_enforced_in_center_then_back_and_covers_back_center_rows(self):
+        # Match Dongguan IMAX GT dimensions: 13 rows x 40 cols
+        rule = SeatRule(mode="center_then_back", seat_count=6, min_row=9)
+        all_coords = {(r, c) for r in range(1, 14) for c in range(1, 41)}
+
+        # 1) Rows 9..10 sold out, row 11 center open -> primary golden pass MUST cover row 11
+        sold_1 = all_coords - {(11, c) for c in range(18, 24)}
+        smap_1 = parse_seat_payload("dg1", _build_region_payload(13, 40, sold=sold_1))
+        res_1 = find_matching_seats(smap_1, rule)
+        self.assertTrue(res_1.matched)
+        self.assertEqual(res_1.blocks[0].seats[0].row_num, 11)
+        self.assertEqual(len(res_1.blocks[0].seats), 6)
+
+        # 2) Rows 9..13 center sold out, row 8 center open and row 12 side open -> fallback MUST respect min_row=9
+        sold_2 = all_coords - (
+            {(8, c) for c in range(18, 24)} | {(12, c) for c in range(1, 7)}
+        )
+        smap_2 = parse_seat_payload("dg2", _build_region_payload(13, 40, sold=sold_2))
+        res_2 = find_matching_seats(smap_2, rule)
+        self.assertTrue(res_2.matched)
+        self.assertEqual(res_2.blocks[0].seats[0].row_num, 12)
+        self.assertGreaterEqual(res_2.blocks[0].seats[0].row_num, 9)
+
+        # 3) Full hall -> matches row 9 dead-center 6 seats
+        smap_3 = parse_seat_payload("dg3", _build_region_payload(13, 40))
+        res_3 = find_matching_seats(smap_3, rule)
+        self.assertTrue(res_3.matched)
+        self.assertEqual(res_3.blocks[0].seats[0].row_num, 9)
+        # Both 17..22 (avg 19.5) and 18..23 (avg 20.5) are equidistant from ideal_col=20.0; tie-breaker picks lower col
+        self.assertEqual([s.col_index for s in res_3.blocks[0].seats], [17, 18, 19, 20, 21, 22])
+
 
 if __name__ == "__main__":
     unittest.main()

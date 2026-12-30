@@ -297,6 +297,8 @@ def _allowed_bounds(seat_map: SeatMap, rule: SeatRule) -> Tuple[int, int, int, i
 
     if rule.min_row is not None:
         r_low = max(1, rule.min_row)
+        if rule.max_row is None:
+            r_high = total_rows
     if rule.max_row is not None:
         r_high = min(total_rows, rule.max_row)
     if r_low > r_high:
@@ -396,7 +398,7 @@ def find_matching_seats(seat_map: SeatMap, rule: SeatRule) -> SeatMatchResult:
 
     need = max(1, rule.seat_count)
     r_low, r_high, c_low, c_high = _allowed_bounds(seat_map, rule)
-    ideal_row = seat_map.total_rows * 0.60
+    ideal_row = min(float(r_high), max(float(r_low), seat_map.total_rows * 0.60))
     ideal_col = seat_map.total_cols * 0.50
     blocks = _collect_blocks(
         seat_map, need, r_low, r_high, c_low, c_high, ideal_row, ideal_col
@@ -405,16 +407,21 @@ def find_matching_seats(seat_map: SeatMap, rule: SeatRule) -> SeatMatchResult:
     if not blocks and rule.mode == "center_then_back":
         back_r_low = max(1, math.ceil(seat_map.total_rows * 0.55))
         back_r_high = seat_map.total_rows
-        blocks = _collect_blocks(
-            seat_map,
-            need,
-            back_r_low,
-            back_r_high,
-            1,
-            seat_map.total_cols,
-            seat_map.total_rows * 0.75,
-            ideal_col,
-        )
+        if rule.min_row is not None:
+            back_r_low = max(back_r_low, rule.min_row)
+        if rule.max_row is not None:
+            back_r_high = min(back_r_high, rule.max_row)
+        if back_r_low <= back_r_high:
+            blocks = _collect_blocks(
+                seat_map,
+                need,
+                back_r_low,
+                back_r_high,
+                1,
+                seat_map.total_cols,
+                min(float(back_r_high), max(float(back_r_low), seat_map.total_rows * 0.75)),
+                ideal_col,
+            )
 
     top_sig = "|".join(
         ",".join(s.seat_no for s in b.seats)
