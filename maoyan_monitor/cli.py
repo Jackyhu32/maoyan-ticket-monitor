@@ -15,7 +15,7 @@ from .config import ProjectPaths, SeatRule, WatchRule, load_config, save_config,
 from .daemon import daemon_status, start_daemon, stop_daemon, tail_logs
 from .engine import MonitorEngine
 from .maoyan_api import MaoyanClient
-from .notifier import send_bark, send_callmebot_call
+from .notifier import send_bark, send_callmebot_call, send_webhook, wait_for_alert
 from .seat_analyzer import find_matching_seats
 from .watchdog import run_watchdog_check
 
@@ -188,7 +188,38 @@ def _cmd_config(args: argparse.Namespace, paths: ProjectPaths) -> int:
             f"auto_open_browser={cfg.auto_open_browser}"
         )
         return 0
+
+    if args.config_action == "webhook":
+        if args.clear:
+            cfg.alert_webhook_url = ""
+        elif args.url is not None:
+            cfg.alert_webhook_url = args.url.strip()
+        save_config(cfg, paths)
+        print(f"已更新 Webhook 配置：enabled={bool(cfg.alert_webhook_url)}")
+        return 0
+
+    if args.config_action == "hook":
+        if args.clear:
+            cfg.on_alert_command = ""
+        elif args.command is not None:
+            cfg.on_alert_command = args.command.strip()
+        save_config(cfg, paths)
+        print(f"已更新本地唤醒命令：enabled={bool(cfg.on_alert_command)}")
+        return 0
     return 1
+
+
+def _cmd_test_webhook(args: argparse.Namespace, paths: ProjectPaths) -> int:
+    cfg = load_config(paths)
+    ok, msg = send_webhook(
+        cfg,
+        "猫眼电影监控 Webhook 测试通知",
+        "放票时会通过此通道秒级推送场次与直达链接。",
+        url="https://i.maoyan.com/",
+        urgent=True,
+    )
+    print(f"Webhook 测试结果：ok={ok} ({msg})")
+    return 0 if ok else 1
 
 
 def _cmd_test_bark(args: argparse.Namespace, paths: ProjectPaths) -> int:
@@ -408,6 +439,28 @@ def _cmd_daemon(args: argparse.Namespace, paths: ProjectPaths) -> int:
             if rec.get("url"):
                 print(f"  直达链接: {rec['url']}")
         return 0
+    if args.cmd == "wait-alert":
+        rec = wait_for_alert(
+            paths,
+            urgent_only=args.urgent_only,
+            timeout_sec=args.timeout,
+        )
+        if rec is None:
+            if args.json:
+                print("{}")
+            else:
+                print("等待超时，期间暂无新提醒。")
+            return 124
+        if args.json:
+            print(json.dumps(rec, ensure_ascii=False))
+            return 0
+        tag = "紧急" if rec.get("urgent") else "普通"
+        print(f"[{rec.get('time', '')}] ({tag}) {rec.get('title', '')}")
+        if rec.get("body"):
+            print(rec["body"])
+        if rec.get("url"):
+            print(f"直达链接: {rec['url']}")
+        return 0
     if args.cmd == "watchdog":
         res = run_watchdog_check(paths, dry_run=args.dry_run)
         print(json.dumps(res, ensure_ascii=False))
@@ -476,8 +529,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_notify.add_argument("--no-desktop", dest="desktop", action="store_false", help="关闭桌面系统弹窗提醒")
     p_notify.add_argument("--auto-open", dest="auto_open", action="store_true", default=None, help="放票时自动用浏览器打开选座页")
     p_notify.add_argument("--no-auto-open", dest="auto_open", action="store_false", help="关闭自动打开选座页")
+    p_wh = cfg_sub.add_parser("webhook", help="配置企业微信/飞书/钉钉或通用 Webhook 提醒")
+    p_wh.add_argument("url", nargs="?", default=None, help="Webhook URL")
+    p_wh.add_argument("--clear", action="store_true", help="清空 Webhook 配置")
+    p_hook = cfg_sub.add_parser("hook", help="配置放票瞬间触发的本地唤醒命令（环境变量传递告警内容）")
+    p_hook.add_argument("command", nargs="?", default=None, help="命令字符串，如 curl/脚本路径")
+    p_hook.add_argument("--clear", action="store_true", help="清空本地唤醒命令")
 
     sub.add_parser("test-bark", help="发送一条测试 Bark 强提醒")
+    sub.add_parser("test-webhook", help="发送一条测试 Webhook 提醒")
     p_tcmb = sub.add_parser("test-callmebot", help="发起一次 CallMeBot Telegram 语音来电测试")
     p_tcmb.add_argument(
         "--text",
@@ -542,6 +602,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_alerts = sub.add_parser("alerts", help="查看结构化放票/锁座提醒记录（logs/alerts.jsonl，供 AI 轮询通知用户）")
     p_alerts.add_argument("--tail", type=int, default=10, help="输出最后 N 条提醒")
     p_alerts.add_argument("--json", action="store_true", help="以 JSON 数组输出")
+    p_wait = sub.add_parser("wait-alert", help="零 Token 阻塞等待下一条新提醒，事件触发后立即打印并退出（适合唤醒本地 AI Agent）")
+    p_wait.add_argument("--urgent-only", action="store_true", help="仅等待紧急放票/锁座/验证码提醒")
+    p_wait.add_argument("--timeout", type=float, default=0.0, help="超时秒数（默认 0 表示一直等待）")
+    p_wait.add_argument("--json", action="store_true", help="以 JSON 对象输出")
     p_wd = sub.add_parser("watchdog", help="执行一次外部看门狗健康巡检（由计划任务调用）")
     p_wd.add_argument("--dry-run", action="store_true", help="演练模式，不重启且不发送通知")
     sub.add_parser("health-report", help="立即推送一次当前监控健康巡检报告到 Bark")
@@ -566,6 +630,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_config(args, paths)
     if args.cmd == "test-bark":
         return _cmd_test_bark(args, paths)
+    if args.cmd == "test-webhook":
+        return _cmd_test_webhook(args, paths)
     if args.cmd == "test-callmebot":
         return _cmd_test_callmebot(args, paths)
     if args.cmd == "login":
@@ -578,6 +644,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_watch(args, paths)
     if args.cmd == "run":
         return _cmd_run(args, paths)
-    if args.cmd in ("start", "stop", "status", "logs", "alerts", "watchdog", "health-report", "probe-login"):
+    if args.cmd in ("start", "stop", "status", "logs", "alerts", "wait-alert", "watchdog", "health-report", "probe-login"):
         return _cmd_daemon(args, paths)
     return 1

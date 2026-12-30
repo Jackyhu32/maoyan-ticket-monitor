@@ -10,12 +10,15 @@ from maoyan_monitor.config import AppConfig, MonitorState, ProjectPaths, SeatRul
 from maoyan_monitor.engine import MonitorEngine, match_showtime, showtime_priority_key
 from maoyan_monitor.maoyan_api import MaoyanApiError, MaoyanClient, RateLimitError, Showtime
 from maoyan_monitor.notifier import (
+    append_alert_event,
     build_bark_payload,
     build_callmebot_params,
     build_callmebot_url,
+    build_webhook_payload,
     dispatch_alert,
     send_bark,
     send_callmebot_call,
+    wait_for_alert,
 )
 from maoyan_monitor.seat_analyzer import parse_seat_payload
 
@@ -1140,6 +1143,79 @@ class EngineAndNotifierTests(unittest.TestCase):
             # 1 from direct call + 1 baseline + 1 new show (NOT 2)
             self.assertEqual(len(all_records), 3)
             self.assertIn("sched:w_nobark:nb2", state.alert_history)
+
+    def test_webhook_payload_formats_wecom_feishu_dingtalk_and_generic(self):
+        wecom = build_webhook_payload(
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+            "新排期",
+            "13:10 IMAX",
+            url="https://i.maoyan.com/seats/1",
+        )
+        self.assertEqual(wecom["msgtype"], "text")
+        self.assertIn("新排期", wecom["text"]["content"])
+
+        feishu = build_webhook_payload(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+            "新排期",
+            "13:10 IMAX",
+        )
+        self.assertEqual(feishu["msg_type"], "text")
+        self.assertIn("13:10 IMAX", feishu["content"]["text"])
+
+        ding = build_webhook_payload(
+            "https://oapi.dingtalk.com/robot/send?access_token=abc",
+            "新排期",
+            "13:10 IMAX",
+        )
+        self.assertEqual(ding["msgtype"], "text")
+
+        generic = build_webhook_payload("https://example.com/hook", "新排期", "13:10 IMAX", urgent=True)
+        self.assertEqual(generic["title"], "新排期")
+        self.assertTrue(generic["urgent"])
+
+    def test_dispatch_alert_triggers_webhook_and_on_alert_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = ProjectPaths(root=Path(tmp))
+            paths.ensure_dirs()
+            cfg = AppConfig(
+                bark_url="",
+                alert_webhook_url="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test",
+                on_alert_command="echo wake",
+            )
+            with (
+                patch("maoyan_monitor.notifier.send_webhook", return_value=(True, "HTTP 200")) as mock_wh,
+                patch("maoyan_monitor.notifier.run_on_alert_command", return_value=True) as mock_cmd,
+            ):
+                ok, msg = dispatch_alert(cfg, "放票提醒", "13:10 黄金座", url="meituanmovie://x", urgent=True, paths=paths)
+            self.assertTrue(ok)
+            self.assertIn("webhook", msg)
+            self.assertIn("hook", msg)
+            mock_wh.assert_called_once()
+            mock_cmd.assert_called_once()
+
+    def test_wait_for_alert_wakes_immediately_and_respects_urgent_only(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = ProjectPaths(root=Path(tmp))
+            paths.ensure_dirs()
+            # Pre-existing alert must be ignored by wait_for_alert
+            append_alert_event(paths, "旧提醒", "应忽略", urgent=True)
+
+            def _writer():
+                time.sleep(0.1)
+                append_alert_event(paths, "普通巡检", "跳过", urgent=False)
+                time.sleep(0.1)
+                append_alert_event(paths, "紧急放票", "13:10 2连座", url="meituanmovie://1", urgent=True)
+
+            t = threading.Thread(target=_writer, daemon=True)
+            t.start()
+            rec = wait_for_alert(paths, urgent_only=True, timeout_sec=3.0, poll_interval=0.05)
+            t.join(timeout=1.0)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["title"], "紧急放票")
+            self.assertTrue(rec["urgent"])
 
 
 if __name__ == "__main__":

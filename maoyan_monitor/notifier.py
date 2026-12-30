@@ -311,6 +311,146 @@ def maybe_callmebot_async(
     threading.Thread(target=_worker, name="callmebot-voice", daemon=True).start()
 
 
+def build_webhook_payload(
+    webhook_url: str,
+    title: str,
+    body: str,
+    *,
+    url: Optional[str] = None,
+    urgent: bool = True,
+) -> Dict[str, Any]:
+    """Build payload matching WeCom, Feishu/Lark, DingTalk, or generic JSON webhooks."""
+    parts = [title]
+    if body:
+        parts.append(body)
+    if url:
+        parts.append(f"直达链接：{url}")
+    text = "\n".join(parts)
+    low = (webhook_url or "").lower()
+    if "qyapi.weixin.qq.com" in low or "oapi.dingtalk.com" in low:
+        return {"msgtype": "text", "text": {"content": text}}
+    if "open.feishu.cn" in low or "open.larksuite.com" in low:
+        return {"msg_type": "text", "content": {"text": text}}
+    return {
+        "title": title,
+        "body": body,
+        "url": url or "",
+        "urgent": bool(urgent),
+        "text": text,
+    }
+
+
+def send_webhook(
+    config: AppConfig,
+    title: str,
+    body: str,
+    *,
+    url: Optional[str] = None,
+    urgent: bool = True,
+    timeout: float = 10.0,
+) -> Tuple[bool, str]:
+    """Send alert event to configured WeCom / Feishu / DingTalk / generic webhook."""
+    webhook_url = (config.alert_webhook_url or "").strip()
+    if not webhook_url:
+        return False, "alert_webhook_url is not configured."
+    payload = build_webhook_payload(webhook_url, title, body, url=url, urgent=urgent)
+    try:
+        resp = requests.post(webhook_url, json=payload, timeout=timeout)
+    except requests.RequestException as exc:
+        return False, str(exc)
+
+    body_preview = (resp.text or "").strip().replace("\r", " ").replace("\n", " ")[:200]
+    if not resp.ok:
+        return False, f"HTTP {resp.status_code}: {body_preview}"
+    try:
+        data = resp.json()
+    except ValueError:
+        return True, f"HTTP {resp.status_code}"
+    if isinstance(data, dict):
+        errcode = data.get("errcode")
+        if isinstance(errcode, int) and errcode != 0:
+            return False, f"webhook errcode={errcode}: {data.get('errmsg') or body_preview}"
+        code = data.get("code")
+        if isinstance(code, int) and code not in (0, 200):
+            return False, f"webhook code={code}: {data.get('msg') or body_preview}"
+    return True, f"HTTP {resp.status_code}"
+
+
+def run_on_alert_command(
+    config: AppConfig,
+    title: str,
+    body: str,
+    *,
+    url: Optional[str] = None,
+    urgent: bool = True,
+) -> bool:
+    """Spawn user-configured local wakeup command on alert (zero-token event hook)."""
+    cmd = (config.on_alert_command or "").strip()
+    if not cmd:
+        return False
+    env = os.environ.copy()
+    env["MAOYAN_ALERT_TITLE"] = title or ""
+    env["MAOYAN_ALERT_BODY"] = body or ""
+    env["MAOYAN_ALERT_URL"] = url or ""
+    env["MAOYAN_ALERT_URGENT"] = "1" if urgent else "0"
+    try:
+        subprocess.Popen(
+            cmd,
+            shell=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def wait_for_alert(
+    paths: ProjectPaths,
+    *,
+    urgent_only: bool = False,
+    timeout_sec: float = 0.0,
+    poll_interval: float = 0.5,
+) -> Optional[Dict[str, Any]]:
+    """Block efficiently (0 token, local file watch) until a new alert line arrives."""
+    paths.ensure_dirs()
+    alert_file = paths.alerts_file
+    offset = alert_file.stat().st_size if alert_file.exists() else 0
+    deadline = (time.monotonic() + timeout_sec) if timeout_sec > 0 else None
+    step = max(0.05, float(poll_interval))
+
+    while True:
+        if alert_file.exists():
+            try:
+                size = alert_file.stat().st_size
+                if size < offset:
+                    offset = 0
+                if size > offset:
+                    with alert_file.open("r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(offset)
+                        chunk = fh.read()
+                        offset = fh.tell()
+                    for raw in chunk.splitlines():
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        if urgent_only and not rec.get("urgent"):
+                            continue
+                        return rec
+            except OSError:
+                pass
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        time.sleep(step)
+
+
 def dispatch_alert(
     config: AppConfig,
     title: str,
@@ -328,6 +468,15 @@ def dispatch_alert(
             channels.append("bark")
     else:
         bark_ok, bark_msg = False, "bark_not_configured"
+
+    if (config.alert_webhook_url or "").strip():
+        wh_ok, wh_msg = send_webhook(config, title, body, url=url, urgent=urgent)
+        logger.info("Webhook alert (%s): %s", wh_ok, wh_msg)
+        if wh_ok:
+            channels.append("webhook")
+
+    if run_on_alert_command(config, title, body, url=url, urgent=urgent):
+        channels.append("hook")
 
     maybe_callmebot_async(config, title, body, urgent=urgent)
     if maybe_desktop_notify(config, title, body):

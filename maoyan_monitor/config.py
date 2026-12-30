@@ -178,6 +178,8 @@ class AppConfig:
     callmebot_urgent_only: bool = True
     desktop_notify: bool = False
     auto_open_browser: bool = False
+    alert_webhook_url: str = ""
+    on_alert_command: str = ""
     browser_channel: str = "auto"
     schedule_interval_sec: int = 60
     seat_interval_sec: int = 20
@@ -206,6 +208,8 @@ class AppConfig:
             callmebot_urgent_only=bool(data.get("callmebot_urgent_only", True)),
             desktop_notify=bool(data.get("desktop_notify", False)),
             auto_open_browser=bool(data.get("auto_open_browser", False)),
+            alert_webhook_url=str(data.get("alert_webhook_url", "")).strip(),
+            on_alert_command=str(data.get("on_alert_command", "")).strip(),
             browser_channel=str(data.get("browser_channel", "auto")),
             schedule_interval_sec=max(10, int(data.get("schedule_interval_sec", 60))),
             seat_interval_sec=max(10, int(data.get("seat_interval_sec", 20))),

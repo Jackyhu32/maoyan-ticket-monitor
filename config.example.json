@@ -13,6 +13,8 @@
   "callmebot_urgent_only": true,
   "desktop_notify": false,
   "auto_open_browser": false,
+  "alert_webhook_url": "",
+  "on_alert_command": "",
   "browser_channel": "auto",
   "schedule_interval_sec": 60,
   "seat_interval_sec": 20,
